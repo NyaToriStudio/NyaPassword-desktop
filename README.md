@@ -198,6 +198,11 @@ git push origin HEAD v0.1.0
 | `COMMON_DEPLOY_KEY` | 检出私有的 common 仓库（只读部署密钥） |
 | `NPW_UPDATE_PRIVATE_KEY` | 更新签名私钥（minisign，无口令），签 `SHA256SUMS` |
 | `NPW_UPDATE_PUBKEY` | 对应公钥的 base64 行，编译进程序 |
+| `APPLE_CERT_P12_BASE64` | Base64 编码的 `Developer ID Application` 证书（`.p12`，含私钥） |
+| `APPLE_CERT_P12_PASSWORD` | 导出 `.p12` 时设置的密码 |
+| `APPLE_ID` | Apple 开发者账号邮箱（用于公证） |
+| `APPLE_TEAM_ID` | Apple 开发者 Team ID（用于公证） |
+| `APPLE_APP_SPECIFIC_PASSWORD` | Apple App 专用密码（用于 `notarytool` 公证） |
 
 生成更新签名密钥（只需一次，私钥放在仓库之外的 `..\signing\`，并离线备份）：
 

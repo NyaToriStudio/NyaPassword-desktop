@@ -163,6 +163,62 @@ jobs:
           npm ci --prefix common/web --no-audit --no-fund
           npm ci --prefix desktop --no-audit --no-fund
 
+      - name: Import Apple Developer ID certificate and notary credentials
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          for name in APPLE_CERT_P12_BASE64 APPLE_CERT_P12_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required GitHub secret: ${name}" >&2
+              exit 1
+            fi
+          done
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/nya-signing-${GITHUB_RUN_ID}-${{ matrix.label }}.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id-${GITHUB_RUN_ID}-${{ matrix.label }}.p12"
+
+          printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -P "$APPLE_CERT_P12_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          # Add temporary keychain to user search list so Tauri's codesign finds the identity.
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$SIGN_ID" ]; then
+            echo "No 'Developer ID Application' identity found in imported certificate" >&2
+            exit 1
+          fi
+
+          xcrun notarytool store-credentials "nya-notary" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --keychain "$KEYCHAIN_PATH"
+
+          echo "APPLE_SIGNING_IDENTITY=$SIGN_ID" >> "$GITHUB_ENV"
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "NOTARY_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
       - name: Build installers
         working-directory: desktop
         shell: bash
@@ -170,6 +226,10 @@ jobs:
           # compiled into the app's updater (src-tauri/src/updater.rs)
           NPW_UPDATE_REPO: ${{ github.repository }}
           NPW_UPDATE_PUBKEY: ${{ secrets.NPW_UPDATE_PUBKEY }}
+          # Tauri signs and notarizes the .app bundle before creating the .dmg on macOS
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -z "${NPW_UPDATE_PUBKEY}" ]; then
             echo "::warning::NPW_UPDATE_PUBKEY is not set: this build will not install updates by itself"
@@ -210,6 +270,27 @@ jobs:
               ;;
           esac
           ls -l dist
+
+      - name: Sign, notarize, and staple macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          APP_PATH="$(find "target/${TARGET}/release/bundle/macos" -maxdepth 1 -type d -name '*.app' | head -n 1)"
+          desktop/scripts/sign-notarize-macos.sh "dist/NyaPassword_${VERSION}_${LABEL}.dmg" "$APP_PATH"
+
+      - name: Clean up signing keychain
+        if: runner.os == 'macOS' && always()
+        shell: bash
+        run: |
+          security list-keychains -d user -s login.keychain-db || true
+          if [ -n "${CODESIGN_KEYCHAIN:-}" ] && [ -f "$CODESIGN_KEYCHAIN" ]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/developer-id-${GITHUB_RUN_ID}-${{ matrix.label }}.p12"
 
       - name: Upload installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
